@@ -1,9 +1,13 @@
 /*
-  nRF52840 Macro Pad - firmware v0.4
+  nRF52840 Macro Pad - firmware v0.6
   Author: Bidhan Aryal
 
-  Every key and encoder action is stored in flash and can be changed with
-  the configurator page over the USB serial port.
+  Features:
+  - Idle (>4s inactivity): Minimalist Clock & Date screen (with subtle pixel shift)
+  - Active (key/encoder press/turn, profile switch, save/reset): Minimalist Profile & Shortcut view
+  - True 1-Click URL Launcher (T_URL / type 7): Opens OS Run/Launcher (Win+R) and launches URL
+  - Flash Persistence: Saves keymap, active profile, and synced clock across reboots
+  - USB Serial Sync: TIME|YYYY-MM-DD|HH:MM:SS
 */
 
 #include <Adafruit_TinyUSB.h>
@@ -12,6 +16,9 @@
 #include <Wire.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_SH110X.h>
+#include <Fonts/FreeSansBold12pt7b.h>
+#include <Fonts/FreeSans9pt7b.h>
+#include <Fonts/TomThumb.h>
 
 // --- Pre-declarations for Arduino Preprocessor ---
 struct Button { int pin; bool stable; bool lastRaw; uint32_t changedAt; bool wentPressed; bool wentReleased; };
@@ -20,6 +27,9 @@ void buttonBegin(Button &b, int pin);
 void buttonUpdate(Button &b);
 void encoderBegin(Encoder &e, int a, int b);
 int8_t encoderRead(Encoder &e);
+void drawScreen();
+void saveProfile();
+void saveClock();
 // -------------------------------------------------
 
 // ---------------------------------------------------------------------------
@@ -47,6 +57,7 @@ int8_t encoderRead(Encoder &e);
 #define ENCODER_REVERSE         0
 #define DEBOUNCE_MS             8
 #define OLED_ADDRESS            0x3C
+#define ACTIVE_HOLD_MS          4000UL
 
 // ---------------------------------------------------------------------------
 // 2. USB HID
@@ -90,16 +101,39 @@ void typeText(const char *s) {
   }
 }
 
+void launchUrl(const char *url) {
+  if (!usbHid.ready() || !url || !url[0]) return;
+  // Open Windows Run dialog (Win + R)
+  uint8_t rKey[6] = { HID_KEY_R, 0, 0, 0, 0, 0 };
+  usbHid.keyboardReport(RID_KEYBOARD, KEYBOARD_MODIFIER_LEFTGUI, rKey);
+  delay(15);
+  usbHid.keyboardRelease(RID_KEYBOARD);
+  delay(160);
+
+  // Auto-prepend https:// if bare domain was entered
+  if (strncmp(url, "http://", 7) != 0 && strncmp(url, "https://", 8) != 0 && !strstr(url, "://")) {
+    typeText("https://");
+  }
+  typeText(url);
+  delay(15);
+
+  uint8_t enterKey[6] = { HID_KEY_ENTER, 0, 0, 0, 0, 0 };
+  usbHid.keyboardReport(RID_KEYBOARD, 0, enterKey);
+  delay(15);
+  usbHid.keyboardRelease(RID_KEYBOARD);
+}
+
 // ---------------------------------------------------------------------------
-// 3. CONFIG (kept in flash)
+// 3. CONFIG & CLOCK (kept in flash)
 // ---------------------------------------------------------------------------
 #define PROFILES_N 3
 #define SLOTS      12
 #define CFG_MAGIC  0xA502
 #define CFG_FILE   "/config.bin"
 #define PROF_FILE  "/profile.bin"
+#define CLOCK_FILE "/clock.bin"
 
-enum { T_NONE, T_KEY, T_MEDIA, T_SCROLL, T_TEXT, T_NEXT, T_PREV };
+enum { T_NONE, T_KEY, T_MEDIA, T_SCROLL, T_TEXT, T_NEXT, T_PREV, T_URL };
 
 struct Action {
   uint8_t type;
@@ -125,6 +159,7 @@ void setA(uint8_t p, uint8_t s, uint8_t type, uint8_t mod, uint16_t code, const 
   Action &a = cfg.a[p][s];
   a.type = type; a.mod = mod; a.code = code;
   strncpy(a.label, label, 7);
+  a.label[7] = 0;
 }
 
 void setDefaults() {
@@ -159,10 +194,10 @@ void setDefaults() {
   for (uint8_t p = 0; p < PROFILES_N; p++) {
     setA(p, 6, T_MEDIA, 0, 0xE9, "Vol +");
     setA(p, 7, T_MEDIA, 0, 0xEA, "Vol -");
-    setA(p, 8, T_NEXT, 0, 0, "Profile");
+    setA(p, 8, T_MEDIA, 0, 0xE2, "Mute");
     setA(p, 9, T_SCROLL, 1, 1, "Zoom +");
     setA(p, 10, T_SCROLL, 1, 255, "Zoom -");
-    setA(p, 11, T_KEY, 0, HID_KEY_ENTER, "Enter");
+    setA(p, 11, T_NEXT, 0, 0, "Profile");
   }
 }
 
@@ -184,6 +219,14 @@ void loadConfig() {
   setDefaults();
 }
 
+void saveProfile() {
+  InternalFS.remove(PROF_FILE);
+  if (fsFile.open(PROF_FILE, FILE_O_WRITE)) {
+    fsFile.write(&cur, 1);
+    fsFile.close();
+  }
+}
+
 void loadProfile() {
   uint8_t v = 0;
   if (fsFile.open(PROF_FILE, FILE_O_READ)) { fsFile.read(&v, 1); fsFile.close(); }
@@ -191,40 +234,225 @@ void loadProfile() {
 }
 
 // ---------------------------------------------------------------------------
-// 4. OLED
+// 4. CLOCK & ACTIVITY STATE
 // ---------------------------------------------------------------------------
-Adafruit_SH1106G display(128, 64, &Wire, -1);
+struct ClockTime {
+  int year;
+  int month;
+  int day;
+  int hour;
+  int minute;
+  int second;
+  uint32_t lastTickMs;
+};
 
-void drawScreen() {
-  display.clearDisplay();
-  display.setTextColor(SH110X_WHITE);
-  display.setTextSize(2);
-  display.setCursor(0, 0);
-  display.print(cfg.name[cur]);
-  display.drawFastHLine(0, 20, 128, SH110X_WHITE);
-  display.setTextSize(1);
-  for (uint8_t i = 0; i < 6; i++) {
-    display.setCursor((i % 3) * 43, 30 + (i / 3) * 18);
-    display.print(cfg.a[cur][i].label);
+struct SavedClock {
+  uint32_t magic;
+  int year, month, day, hour, minute, second;
+};
+
+ClockTime clk = { 2026, 12, 2, 20, 40, 0, 0 };
+uint32_t lastActiveMs = 0;
+int8_t activeSlot = -1;
+bool wasIdle = false;
+
+void saveClock() {
+  SavedClock sc = { 0x434C4B31, clk.year, clk.month, clk.day, clk.hour, clk.minute, clk.second };
+  InternalFS.remove(CLOCK_FILE);
+  if (fsFile.open(CLOCK_FILE, FILE_O_WRITE)) {
+    fsFile.write((uint8_t *)&sc, sizeof(sc));
+    fsFile.close();
   }
-  display.display();
+}
+
+bool loadClock() {
+  SavedClock sc;
+  if (fsFile.open(CLOCK_FILE, FILE_O_READ)) {
+    int n = fsFile.read((uint8_t *)&sc, sizeof(sc));
+    fsFile.close();
+    if (n == (int)sizeof(sc) && sc.magic == 0x434C4B31) {
+      clk.year = sc.year; clk.month = sc.month; clk.day = sc.day;
+      clk.hour = sc.hour; clk.minute = sc.minute; clk.second = sc.second;
+      clk.lastTickMs = millis();
+      return true;
+    }
+  }
+  return false;
+}
+
+int monthFromBuild(const char *m) {
+  const char *months = "JanFebMarAprMayJunJulAugSepOctNovDec";
+  const char *p = strstr(months, m);
+  return p ? ((p - months) / 3) + 1 : 1;
+}
+
+void initClockFromBuild() {
+  char monStr[4] = {0};
+  int d = 1, y = 2026, hh = 0, mm = 0, ss = 0;
+  sscanf(__DATE__, "%3s %d %d", monStr, &d, &y);
+  sscanf(__TIME__, "%d:%d:%d", &hh, &mm, &ss);
+  clk.year = y;
+  clk.month = monthFromBuild(monStr);
+  clk.day = d;
+  clk.hour = hh;
+  clk.minute = mm;
+  clk.second = ss;
+  clk.lastTickMs = millis();
+}
+
+bool isLeapYear(int y) {
+  return (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0);
+}
+
+int daysInMonth(int y, int m) {
+  static const int dim[12] = { 31,28,31,30,31,30,31,31,30,31,30,31 };
+  if (m == 2 && isLeapYear(y)) return 29;
+  return dim[(m >= 1 && m <= 12) ? (m - 1) : 0];
+}
+
+void stepClock() {
+  uint32_t now = millis();
+  while ((now - clk.lastTickMs) >= 1000UL) {
+    clk.lastTickMs += 1000UL;
+    clk.second++;
+    if (clk.second >= 60) {
+      clk.second = 0;
+      clk.minute++;
+      if ((clk.minute % 15) == 0) saveClock();
+    }
+    if (clk.minute >= 60) { clk.minute = 0; clk.hour++; }
+    if (clk.hour >= 24) {
+      clk.hour = 0;
+      clk.day++;
+      int dim = daysInMonth(clk.year, clk.month);
+      if (clk.day > dim) {
+        clk.day = 1;
+        clk.month++;
+        if (clk.month > 12) { clk.month = 1; clk.year++; }
+      }
+    }
+  }
+}
+
+void markActive(int8_t slot) {
+  lastActiveMs = millis();
+  if (slot >= 0) activeSlot = slot;
+  wasIdle = false;
+  drawScreen();
+}
+
+bool isIdleMode() {
+  return (millis() - lastActiveMs) >= ACTIVE_HOLD_MS;
 }
 
 // ---------------------------------------------------------------------------
-// 5. RUN AN ACTION (Supports Hold/Release logic)
+// 5. MINIMALIST OLED (SH1106 128x64)
+// ---------------------------------------------------------------------------
+Adafruit_SH1106G display(128, 64, &Wire, -1);
+
+void drawIdleClock() {
+  display.clearDisplay();
+  display.setTextColor(SH110X_WHITE);
+
+  // Subtle pixel shift every minute to prevent static retention
+  int shiftX = ((clk.minute % 3) - 1) * 3;
+  int shiftY = (((clk.minute / 3) % 3) - 1) * 2;
+
+  char timeBuf[9];
+  snprintf(timeBuf, sizeof(timeBuf), "%02d:%02d", clk.hour, clk.minute);
+
+  char secBuf[4];
+  snprintf(secBuf, sizeof(secBuf), "%02d", clk.second);
+
+  static const char *mNames[12] = {
+    "JAN","FEB","MAR","APR","MAY","JUN","JUL","AUG","SEP","OCT","NOV","DEC"
+  };
+  char dateBuf[16];
+  snprintf(dateBuf, sizeof(dateBuf), "%s %02d  %04d",
+           mNames[(clk.month >= 1 && clk.month <= 12) ? (clk.month - 1) : 0],
+           clk.day, clk.year);
+
+  display.setFont(&FreeSansBold12pt7b);
+  display.setCursor(10 + shiftX, 28 + shiftY);
+  display.print(timeBuf);
+
+  display.setFont(&TomThumb);
+  display.setCursor(86 + shiftX, 20 + shiftY);
+  display.print(secBuf);
+
+  display.drawFastHLine(10 + shiftX, 36 + shiftY, 108, SH110X_WHITE);
+
+  display.setFont(&TomThumb);
+  display.setCursor(10 + shiftX, 49 + shiftY);
+  display.print(dateBuf);
+
+  display.display();
+}
+
+void drawShortcutView() {
+  display.clearDisplay();
+  display.setTextColor(SH110X_WHITE);
+
+  // Header: active profile name + last triggered slot label
+  display.setFont(&FreeSans9pt7b);
+  display.setCursor(2, 14);
+  display.print(cfg.name[cur]);
+
+  if (activeSlot >= 0 && activeSlot < SLOTS) {
+    const char *actLbl = cfg.a[cur][activeSlot].label;
+    if (actLbl && actLbl[0]) {
+      display.setFont(&TomThumb);
+      display.setCursor(84, 13);
+      display.print(actLbl);
+    }
+  }
+
+  display.drawFastHLine(0, 19, 128, SH110X_WHITE);
+
+  // Minimalist 3x2 key labels
+  display.setFont(&TomThumb);
+  for (uint8_t i = 0; i < 6; i++) {
+    int col = i % 3;
+    int row = i / 3;
+    int x = 2 + col * 42;
+    int y = 34 + row * 18;
+    if (activeSlot == (int8_t)i) {
+      display.fillRoundRect(x - 1, y - 8, 40, 11, 2, SH110X_WHITE);
+      display.setTextColor(SH110X_BLACK);
+    } else {
+      display.setTextColor(SH110X_WHITE);
+    }
+    display.setCursor(x + 1, y);
+    display.print(cfg.a[cur][i].label);
+  }
+
+  display.setTextColor(SH110X_WHITE);
+  display.display();
+}
+
+void drawScreen() {
+  if (isIdleMode()) drawIdleClock();
+  else drawShortcutView();
+}
+
+// ---------------------------------------------------------------------------
+// 6. RUN AN ACTION (Supports Hold/Release logic)
 // ---------------------------------------------------------------------------
 void run(uint8_t slot, bool releaseEvent) {
   const Action &a = cfg.a[cur][slot];
-  
+
   if (releaseEvent) {
     if (a.type == T_KEY && usbHid.ready()) {
       usbHid.keyboardRelease(RID_KEYBOARD);
     }
+    lastActiveMs = millis();
     return;
   }
 
+  markActive(slot);
+
   switch (a.type) {
-    case T_KEY:    
+    case T_KEY:
       if (usbHid.ready()) {
         uint8_t keys[6] = { (uint8_t)a.code, 0, 0, 0, 0, 0 };
         usbHid.keyboardReport(RID_KEYBOARD, a.mod, keys);
@@ -233,14 +461,23 @@ void run(uint8_t slot, bool releaseEvent) {
     case T_MEDIA:  sendMedia(a.code); break;
     case T_SCROLL: sendScroll(a.code == 1 ? 1 : -1, a.mod & 1); break;
     case T_TEXT:   typeText(a.text); break;
-    case T_NEXT:   cur = (cur + 1) % PROFILES_N; drawScreen(); break;
-    case T_PREV:   cur = (cur + PROFILES_N - 1) % PROFILES_N; drawScreen(); break;
+    case T_URL:    launchUrl(a.text); break;
+    case T_NEXT:
+      cur = (cur + 1) % PROFILES_N;
+      saveProfile();
+      markActive(-1);
+      break;
+    case T_PREV:
+      cur = (cur + PROFILES_N - 1) % PROFILES_N;
+      saveProfile();
+      markActive(-1);
+      break;
     default: break;
   }
 }
 
 // ---------------------------------------------------------------------------
-// 6. SERIAL PROTOCOL
+// 7. SERIAL PROTOCOL
 // ---------------------------------------------------------------------------
 void copyClean(char *dst, const char *src, size_t size) {
   size_t n = 0;
@@ -271,14 +508,34 @@ void handleLine(char *line) {
     }
     Serial.println("END");
   } else if (!strcmp(line, "SAVE")) {
-    saveConfig(); drawScreen(); Serial.println("OK");
+    saveConfig();
+    markActive(-1);
+    Serial.println("OK");
   } else if (!strcmp(line, "RESET")) {
-    setDefaults(); saveConfig(); drawScreen(); Serial.println("OK");
+    setDefaults();
+    saveConfig();
+    markActive(-1);
+    Serial.println("OK");
   } else if (!strcmp(line, "BOOT")) {
     Serial.println("OK");
     delay(50);
-    NRF_POWER->GPREGRET = 0x57; 
+    NRF_POWER->GPREGRET = 0x57;
     NVIC_SystemReset();
+  } else if (!strncmp(line, "TIME|", 5)) {
+    // Format: TIME|YYYY-MM-DD|HH:MM:SS
+    char *f[3];
+    if (splitLine(line, f, 3) == 3) {
+      int y, m, d, hh, mm, ss;
+      if (sscanf(f[1], "%d-%d-%d", &y, &m, &d) == 3 &&
+          sscanf(f[2], "%d:%d:%d", &hh, &mm, &ss) == 3) {
+        clk.year = y; clk.month = m; clk.day = d;
+        clk.hour = hh; clk.minute = mm; clk.second = ss;
+        clk.lastTickMs = millis();
+        saveClock();
+        if (isIdleMode()) drawIdleClock();
+        Serial.println("OK");
+      }
+    }
   } else if (line[0] == 'P' && line[1] == '|') {
     char *f[3];
     if (splitLine(line, f, 3) == 3) {
@@ -311,7 +568,7 @@ void pollSerial() {
 }
 
 // ---------------------------------------------------------------------------
-// 7. BUTTONS AND ENCODERS
+// 8. BUTTONS AND ENCODERS
 // ---------------------------------------------------------------------------
 void buttonBegin(Button &b, int pin) {
   b.pin = pin; pinMode(pin, INPUT_PULLUP);
@@ -319,7 +576,7 @@ void buttonBegin(Button &b, int pin) {
 }
 
 void buttonUpdate(Button &b) {
-  b.wentPressed = false; 
+  b.wentPressed = false;
   b.wentReleased = false;
   bool raw = (digitalRead(b.pin) == LOW);
   uint32_t now = millis();
@@ -353,7 +610,7 @@ Button keys[6], enc1Btn, enc2Btn;
 Encoder enc1, enc2;
 
 // ---------------------------------------------------------------------------
-// 8. SETUP AND LOOP
+// 9. SETUP AND LOOP
 // ---------------------------------------------------------------------------
 void setup() {
   usbHid.setPollInterval(2);
@@ -371,15 +628,21 @@ void setup() {
   InternalFS.begin();
   loadConfig();
   loadProfile();
+  if (!loadClock()) initClockFromBuild();
 
   Wire.setPins(OLED_SDA_PIN, OLED_SCL_PIN);
   Wire.begin();
   display.begin(OLED_ADDRESS, true);
+
+  // Start idle with clock & date visible right away
+  lastActiveMs = millis() - ACTIVE_HOLD_MS;
+  wasIdle = true;
   drawScreen();
 }
 
 void loop() {
   pollSerial();
+  stepClock();
 
   for (uint8_t i = 0; i < 6; i++) {
     buttonUpdate(keys[i]);
@@ -390,7 +653,7 @@ void loop() {
   int8_t s = encoderRead(enc1);
   if (s > 0) run(6, false);
   if (s < 0) run(7, false);
-  
+
   buttonUpdate(enc1Btn);
   if (enc1Btn.wentPressed) run(8, false);
   if (enc1Btn.wentReleased) run(8, true);
@@ -398,8 +661,20 @@ void loop() {
   s = encoderRead(enc2);
   if (s > 0) run(9, false);
   if (s < 0) run(10, false);
-  
+
   buttonUpdate(enc2Btn);
   if (enc2Btn.wentPressed) run(11, false);
   if (enc2Btn.wentReleased) run(11, true);
+
+  bool idleNow = isIdleMode();
+  if (idleNow != wasIdle) {
+    wasIdle = idleNow;
+    drawScreen();
+  } else if (idleNow) {
+    static int lastDrawnSec = -1;
+    if (clk.second != lastDrawnSec) {
+      lastDrawnSec = clk.second;
+      drawIdleClock();
+    }
+  }
 }
